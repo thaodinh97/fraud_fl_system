@@ -1,0 +1,30 @@
+version: '3.8'
+
+services:
+  flower-server:
+    build:
+      context: .
+      dockerfile: server/Dockerfile
+    ports:
+      - "8080:8080"
+    command: ["--address", "0.0.0.0:8080", "--clients", "10", "--rounds", "5"]
+
+  flower-client-0:
+    build:
+      context: .
+      dockerfile: client/Dockerfile
+    depends_on:
+      - flower-server
+    volumes:
+      - ./data:/app/data  
+    command: ["--cid", "0", "--server-address", "flower-server:8080", "--data-dir", "/app/data"]
+
+  flower-client-1:
+    build:
+      context: .
+      dockerfile: client/Dockerfile
+    depends_on:
+      - flower-server
+    volumes:
+      - ./data:/app/data
+    command: ["--cid", "1", "--server-address", "flower-server:8080", "--data-dir", "/app/data"]

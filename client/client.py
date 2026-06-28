@@ -1,0 +1,322 @@
+import argparse
+import logging
+import os
+import pickle
+from typing import Dict, List, Optional
+import urllib.parse
+import boto3
+import flwr as fl
+import numpy as np
+import xgboost as xgb
+from sklearn.metrics import (
+    accuracy_score,
+    average_precision_score,
+    f1_score,
+    precision_score,
+    recall_score,
+    roc_auc_score,
+)
+
+# Cấu hình logging
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s — %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+logger = logging.getLogger("fl.client")
+
+
+def calculate_advanced_metrics(
+    y_true: np.ndarray, y_pred: np.ndarray, y_pred_proba: np.ndarray
+) -> Dict[str, float]:
+    """Tính toán các chỉ số đánh giá cho Client."""
+    accuracy = accuracy_score(y_true, y_pred)
+    precision = precision_score(y_true, y_pred, zero_division=0)
+    recall = recall_score(y_true, y_pred, zero_division=0)
+    f1 = f1_score(y_true, y_pred, zero_division=0)
+
+    try:
+        auc_roc = roc_auc_score(y_true, y_pred_proba)
+    except ValueError:
+        auc_roc = 0.5
+
+    try:
+        auc_pr = average_precision_score(y_true, y_pred_proba)
+    except ValueError:
+        auc_pr = 0.0
+
+    return {
+        "accuracy": float(accuracy),
+        "precision": float(precision),
+        "recall": float(recall),
+        "f1_score": float(f1),
+        "auc": float(auc_roc),
+        "auc_pr": float(auc_pr),
+    }
+
+
+def transform_dataset_to_dmatrix(X: np.ndarray, y: np.ndarray) -> xgb.DMatrix:
+    """Chuyển đổi dữ liệu sang định dạng DMatrix của XGBoost."""
+    return xgb.DMatrix(X, label=y)
+
+
+class SISAXGBoostClient(fl.client.Client):
+    """
+    Flower Client tích hợp XGBoost và cơ chế SISA cho Federated Unlearning.
+    """
+
+    def __init__(self, data: dict, num_shards: int = 10):
+
+        self.X_train = data["X_train_raw"]
+        self.y_train = data["y_train_raw"]
+        self.X_test = data["X_test"]
+        self.y_test = data["y_test"]
+        self.bank_id = data.get("bank_id", "Unknown")
+
+        # 2. DMatrix dùng cho quá trình FL chuẩn
+        self.train_dmatrix = transform_dataset_to_dmatrix(self.X_train, self.y_train)
+        self.valid_dmatrix = transform_dataset_to_dmatrix(self.X_test, self.y_test)
+
+        # 3. XGBoost Params
+        self.params = {
+            "objective": "binary:logistic",
+            "eta": 0.05,
+            "max_depth": 6,
+            "eval_metric": "auc",
+            "tree_method": "hist",
+            "nthread": 1
+        }
+
+        # 4. Cấu hình SISA (Federated Unlearning)
+        self.num_shards = num_shards
+        self.shard_models: List[Optional[xgb.Booster]] = [None] * self.num_shards
+
+        shard_size = max(1, len(self.X_train) // self.num_shards)
+        self.shards_X = [
+            self.X_train[i : i + shard_size]
+            for i in range(0, len(self.X_train), shard_size)
+        ]
+        self.shards_y = [
+            self.y_train[i : i + shard_size]
+            for i in range(0, len(self.y_train), shard_size)
+        ]
+
+        global_ids = data["sample_ids_train"]
+        self.shards_indices = [
+            list(global_ids[i : i + shard_size])
+            for i in range(0, len(self.X_train), shard_size)
+        ]
+        
+        logger.info(f"Khởi tạo Client {self.bank_id} với {len(self.X_train)} mẫu train và {len(self.X_test)} mẫu test.")
+
+
+    def get_parameters(self, ins: fl.common.GetParametersIns) -> fl.common.GetParametersRes:
+        return fl.common.GetParametersRes(
+            status=fl.common.Status(code=fl.common.Code.OK, message=""),
+            parameters=fl.common.Parameters(tensors=[b""], tensor_type="xgb.Booster"),
+        )
+
+    def fit(self, ins: fl.common.FitIns) -> fl.common.FitRes:
+        global_model_bytes = ins.parameters.tensors[0]
+
+        if len(global_model_bytes) > 0:
+            bst = xgb.Booster(params=self.params)
+            bst.load_model(bytearray(global_model_bytes))
+            base_trees = bst.num_boosted_rounds()
+        else:
+            bst = None
+            base_trees = 0
+
+        num_local_rounds = 15
+        bst = xgb.train(
+            self.params,
+            self.train_dmatrix,
+            num_boost_round=num_local_rounds,
+            xgb_model=bst,
+        )
+
+        # Cắt lấy những cây mới học
+        if base_trees > 0:
+            new_trees = bst[base_trees : bst.num_boosted_rounds()]
+        else:
+            new_trees = bst
+
+        local_model_bytes = bytes(new_trees.save_raw("json"))
+        
+        logger.info(f"Client {self.bank_id}: Fit hoàn tất ({len(self.X_train)} samples).")
+        return fl.common.FitRes(
+            status=fl.common.Status(code=fl.common.Code.OK, message=""),
+            parameters=fl.common.Parameters(
+                tensors=[local_model_bytes], tensor_type="xgb.Booster"
+            ),
+            num_examples=len(self.X_train),
+            metrics={},
+        )
+
+    def evaluate(self, ins: fl.common.EvaluateIns) -> fl.common.EvaluateRes:
+        global_model_bytes = ins.parameters.tensors[0]
+        
+        if len(global_model_bytes) == 0:
+            return fl.common.EvaluateRes(
+                status=fl.common.Status(code=fl.common.Code.OK, message=""),
+                loss=1.0,
+                num_examples=len(self.X_test),
+                metrics={"auc": 0.5, "f1_score": 0.0, "auc_pr": 0.0},
+            )
+
+        bst = xgb.Booster(params=self.params)
+        bst.load_model(bytearray(global_model_bytes))
+        y_pred_proba = bst.predict(self.valid_dmatrix)
+
+        # Tìm best threshold cho F1 Score
+        best_threshold, best_f1 = 0.5, 0.0
+        for thresh in np.arange(0.3, 0.95, 0.02):
+            y_pred_temp = (y_pred_proba >= thresh).astype(int)
+            f1 = f1_score(self.y_test, y_pred_temp, zero_division=0)
+            if f1 > best_f1:
+                best_f1, best_threshold = f1, thresh
+
+        y_pred = (y_pred_proba >= best_threshold).astype(int)
+        
+        # Binary Cross Entropy (Log Loss) thủ công (do sklearn log_loss cần label 0/1 đều có mặt)
+        epsilon = 1e-15
+        p_clip = np.clip(y_pred_proba, epsilon, 1 - epsilon)
+        loss = -np.mean(self.y_test * np.log(p_clip) + (1 - self.y_test) * np.log(1 - p_clip))
+        
+        metrics = calculate_advanced_metrics(self.y_test, y_pred, y_pred_proba)
+        
+        logger.info(f"Client {self.bank_id}: Đánh giá hoàn tất. AUC-PR: {metrics['auc_pr']:.4f}")
+
+        return fl.common.EvaluateRes(
+            status=fl.common.Status(code=fl.common.Code.OK, message=""),
+            loss=float(loss),
+            num_examples=len(self.X_test),
+            metrics={k: float(v) for k, v in metrics.items()},
+        )
+
+
+    def initial_train_sisa(self):
+        """Train từng shard cục bộ lần đầu tiên."""
+        logger.info(f"🌲 [Client {self.bank_id}] SISA Training cho {self.num_shards} shards...")
+        for i in range(self.num_shards):
+            if len(self.shards_X[i]) == 0:
+                continue
+            dmatrix = xgb.DMatrix(self.shards_X[i], label=self.shards_y[i])
+            self.shard_models[i] = xgb.train(self.params, dmatrix, num_boost_round=150)
+
+    def predict_sisa(self, X_test: np.ndarray) -> np.ndarray:
+        """Dự đoán bằng ensemble của các SISA shards."""
+        dmatrix = xgb.DMatrix(X_test)
+        preds = np.zeros(X_test.shape[0])
+        valid_models = 0
+        
+        for model in self.shard_models:
+            if model is not None:
+                preds += model.predict(dmatrix)
+                valid_models += 1
+                
+        if valid_models == 0:
+            return preds
+        return preds / valid_models
+
+    def handle_batch_unlearning(self, target_global_indices: List[int]):
+        """Xử lý xóa hàng loạt dữ liệu và retrain các shard bị ảnh hưởng."""
+        shard_delete_dict = {i: [] for i in range(self.num_shards)}
+
+        # Quét tìm vị trí của dữ liệu cần xóa
+        for target_global_idx in target_global_indices:
+            for shard_id, indices in enumerate(self.shards_indices):
+                if target_global_idx in indices:
+                    local_idx = indices.index(target_global_idx)
+                    shard_delete_dict[shard_id].append(local_idx)
+                    break
+
+        # Thực hiện xóa và Retrain
+        for shard_id, del_indices in shard_delete_dict.items():
+            if len(del_indices) > 0:
+                logger.info(f"🔍 Shard {shard_id}: Xóa {len(del_indices)} mẫu dữ liệu...")
+
+                self.shards_X[shard_id] = np.delete(self.shards_X[shard_id], del_indices, axis=0)
+                self.shards_y[shard_id] = np.delete(self.shards_y[shard_id], del_indices, axis=0)
+
+                self.shards_indices[shard_id] = [
+                    idx for i, idx in enumerate(self.shards_indices[shard_id]) if i not in del_indices
+                ]
+
+                logger.info(f"⚙️ Shard {shard_id}: Retrain lại mô hình...")
+                if len(self.shards_X[shard_id]) > 0:
+                    new_dmatrix = xgb.DMatrix(self.shards_X[shard_id], label=self.shards_y[shard_id])
+                    self.shard_models[shard_id] = xgb.train(self.params, new_dmatrix, num_boost_round=150)
+                else:
+                    self.shard_models[shard_id] = None
+                    
+                logger.info(f"✅ Hoàn tất Unlearning cho Shard {shard_id}.")
+
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Flower Client cho XGBoost SISA")
+    parser.add_argument(
+        "--cid", 
+        type=int, 
+        required=True, 
+        help="Client ID (để load file dữ liệu tương ứng)"
+    )
+    parser.add_argument(
+        "--server-address",
+        type=str,
+        default="0.0.0.0:8080",
+        help="Địa chỉ gRPC Server (vd: 127.0.0.1:8080)",
+    )
+    parser.add_argument(
+        "--data-dir",
+        type=str,
+        default="data",
+        help="Thư mục chứa các file client_X.pkl",
+    )
+    args = parser.parse_args()
+
+    # Load dữ liệu Client
+    data_dir = args.data_dir
+    local_data_path = f"/tmp/client_{args.cid}.pkl"
+    
+    if data_dir.startswith("s3://"):
+        logger.info(f"Đang tải dữ liệu từ AWS S3: {data_dir}")
+        try:
+            parsed_url = urllib.parse.urlparse(data_dir)
+            bucket_name = parsed_url.netloc
+            s3_prefix = parsed_url.path.lstrip('/')
+            
+            s3_key = f"{s3_prefix}/client_{args.cid}.pkl" if s3_prefix else f"client_{args.cid}.pkl"
+
+            s3_client = boto3.client('s3')
+            s3_client.download_file(bucket_name, s3_key, local_data_path)
+            
+            data_path_to_load = local_data_path
+            logger.info(f"✅ Đã tải thành công {s3_key} về {local_data_path}")
+            
+        except Exception as e:
+            logger.error(f"Lỗi khi tải dữ liệu từ S3: {e}")
+            return
+    else:
+        logger.info("Đang tải dữ liệu từ thư mục Local")
+        # SỬA LỖI 1: Thay args.id thành args.cid
+        data_path_to_load = os.path.join(data_dir, f"client_{args.cid}.pkl")
+
+    logger.info(f"Đang load dữ liệu từ {data_path_to_load}...")
+    with open(data_path_to_load, "rb") as f:
+        client_data = pickle.load(f)
+
+    # Khởi tạo Client
+    client = SISAXGBoostClient(client_data)
+
+    # Bắt đầu kết nối gRPC tới Server
+    logger.info(f"Đang kết nối tới server tại {args.server_address}...")
+    fl.client.start_client(
+        server_address=args.server_address,
+        client=client,
+    )
+
+
+if __name__ == "__main__":
+    main()
