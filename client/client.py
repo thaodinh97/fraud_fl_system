@@ -272,7 +272,13 @@ def main():
         "--data-dir",
         type=str,
         default="data",
-        help="Thư mục chứa các file client_X.pkl",
+        help="Thư mục chứa các file client_X.pkl hoặc đường dẫn tới S3",
+    )
+    parser.add_argument(
+        "--forget-ids",
+        type=str,
+        default="",
+        help="Danh sách ID cần xóa, phân tách bởi dấu phẩy",
     )
     args = parser.parse_args()
 
@@ -309,6 +315,12 @@ def main():
 
     # Khởi tạo Client
     client = SISAXGBoostClient(client_data)
+
+    if args.forget_ids:
+        forget_ids = [item.strip() for item in args.forget_ids.split(",") if item.strip()]
+        if forget_ids:
+            logger.info(f"Đang thực hiện unlearning cho IDs: {forget_ids}")
+            client.handle_batch_unlearning([int(item) for item in forget_ids])
 
     # Bắt đầu kết nối gRPC tới Server
     logger.info(f"Đang kết nối tới server tại {args.server_address}...")
