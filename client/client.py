@@ -67,8 +67,8 @@ class SISAXGBoostClient(fl.client.Client):
 
     def __init__(self, data: dict, num_shards: int = 10):
 
-        self.X_train = data["X_train_raw"]
-        self.y_train = data["y_train_raw"]
+        self.X_train = np.asarray(data["X_train_raw"])
+        self.y_train = np.asarray(data["y_train_raw"])
         self.X_test = data["X_test"]
         self.y_test = data["y_test"]
         self.bank_id = data.get("bank_id", "Unknown")
@@ -101,7 +101,8 @@ class SISAXGBoostClient(fl.client.Client):
             for i in range(0, len(self.y_train), shard_size)
         ]
 
-        global_ids = data["sample_ids_train"]
+        self.sample_ids_train = np.asarray(data["sample_ids_train"])
+        global_ids = self.sample_ids_train
         self.shards_indices = [
             list(global_ids[i : i + shard_size])
             for i in range(0, len(self.X_train), shard_size)
@@ -218,29 +219,52 @@ class SISAXGBoostClient(fl.client.Client):
         if valid_models == 0:
             return preds
         return preds / valid_models
+    
+    def _rebuild_training_state_from_shards(self) -> None:
+        """Rebuild retained training arrays and DMatrix after SISA deletion."""
+        non_empty_x = [shard for shard in self.shards_X if len(shard) > 0]
+        non_empty_y = [shard for shard in self.shards_y if len(shard) > 0]
 
-    def handle_batch_unlearning(self, target_global_indices: List[int]):
-        """Xử lý xóa hàng loạt dữ liệu và retrain các shard bị ảnh hưởng."""
-        shard_delete_dict = {i: [] for i in range(self.num_shards)}
+        if non_empty_x:
+            self.X_train = np.concatenate(non_empty_x, axis=0)
+            self.y_train = np.concatenate(non_empty_y, axis=0)
+        else:
+            self.X_train = np.empty((0, self.X_test.shape[1]), dtype=self.X_test.dtype)
+            self.y_train = np.empty((0,), dtype=self.y_test.dtype)
+
+        retained_ids = [idx for shard_indices in self.shards_indices for idx in shard_indices]
+        self.sample_ids_train = np.asarray(retained_ids)
+        self.train_dmatrix = transform_dataset_to_dmatrix(self.X_train, self.y_train)
+
+
+    def handle_batch_unlearning(self, target_global_indices: List[int]) -> Dict[str, object]:
+        shard_delete_dict = {i: [] for i in range(len(self.shards_indices))}
+        found_ids = []
 
         # Quét tìm vị trí của dữ liệu cần xóa
         for target_global_idx in target_global_indices:
             for shard_id, indices in enumerate(self.shards_indices):
                 if target_global_idx in indices:
                     local_idx = indices.index(target_global_idx)
-                    shard_delete_dict[shard_id].append(local_idx)
+                    if local_idx not in shard_delete_dict[shard_id]:
+                        shard_delete_dict[shard_id].append(local_idx)
+                        found_ids.append(target_global_idx)
                     break
 
+        affected_shards = []
         # Thực hiện xóa và Retrain
         for shard_id, del_indices in shard_delete_dict.items():
             if len(del_indices) > 0:
-                logger.info(f"🔍 Shard {shard_id}: Xóa {len(del_indices)} mẫu dữ liệu...")
+                del_indices = sorted(del_indices)
+                affected_shards.append(shard_id)
+                logger.info(f"Shard {shard_id}: Xóa {len(del_indices)} mẫu dữ liệu...")
 
                 self.shards_X[shard_id] = np.delete(self.shards_X[shard_id], del_indices, axis=0)
                 self.shards_y[shard_id] = np.delete(self.shards_y[shard_id], del_indices, axis=0)
 
+                del_index_set = set(del_indices)
                 self.shards_indices[shard_id] = [
-                    idx for i, idx in enumerate(self.shards_indices[shard_id]) if i not in del_indices
+                    idx for i, idx in enumerate(self.shards_indices[shard_id]) if i not in del_index_set
                 ]
 
                 logger.info(f"⚙️ Shard {shard_id}: Retrain lại mô hình...")
@@ -250,7 +274,22 @@ class SISAXGBoostClient(fl.client.Client):
                 else:
                     self.shard_models[shard_id] = None
                     
-                logger.info(f"✅ Hoàn tất Unlearning cho Shard {shard_id}.")
+                logger.info(f"Hoàn tất Unlearning cho Shard {shard_id}.")
+
+        if affected_shards:
+            self._rebuild_training_state_from_shards()
+
+        missing_ids = [idx for idx in target_global_indices if idx not in found_ids]
+        if missing_ids:
+            logger.warning("Không tìm thấy %d forget IDs trong client: %s", len(missing_ids), missing_ids)
+
+        return {
+            "requested": len(target_global_indices),
+            "deleted": len(found_ids),
+            "missing_ids": missing_ids,
+            "affected_shards": affected_shards,
+            "remaining_examples": len(self.X_train),
+        }
 
 
 

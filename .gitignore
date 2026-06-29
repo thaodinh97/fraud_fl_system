@@ -1,6 +1,6 @@
 data/
 raw_data/
-
+__pycache__/
 terraform/base-infra/.terraform/*
 terraform/base-infra/.terraform.lock.hcl
 terraform/base-infra/terraform.tfstate

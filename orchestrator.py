@@ -8,7 +8,7 @@ app = FastAPI(title="Fraud Detection MLOps Control Plane")
 CLUSTER_NAME = "fraud-detection-fl-project-cluster"
 TASK_DEFINITION = "fraud-detection-fl-project-client"
 SUBNETS = ["subnet-0265e2d9fb4c9e4e8"] 
-SECURITY_GROUPS = ["sg-0bb1fd57f279e0c55"] 
+SECURITY_GROUPS = ["sg-0e71868220975418c"] 
 
 ecs_client = boto3.client('ecs', region_name='us-east-1')
 
