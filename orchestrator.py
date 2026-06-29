@@ -7,16 +7,15 @@ app = FastAPI(title="Fraud Detection MLOps Control Plane")
 # Cấu hình các biến hạ tầng (Lấy từ Terraform)
 CLUSTER_NAME = "fraud-detection-fl-project-cluster"
 TASK_DEFINITION = "fraud-detection-fl-project-client"
-SUBNETS = ["subnet-02d462a0672db4f31"] # Thay subnet của bạn
-SECURITY_GROUPS = ["sg-0c08ece8c624851d3"] # Thay SG của bạn
+SUBNETS = ["subnet-0265e2d9fb4c9e4e8"] 
+SECURITY_GROUPS = ["sg-0bb1fd57f279e0c55"] 
 
 ecs_client = boto3.client('ecs', region_name='us-east-1')
 
-# Định nghĩa cấu trúc dữ liệu nhận vào
 class UnlearnRequest(BaseModel):
     client_id: int
     server_ip: str
-    forget_ids: list[str]  # Ví dụ: ["Transaction_123", "Transaction_456"]
+    forget_ids: list[str]  
 
 @app.post("/api/v1/unlearn")
 def trigger_client_unlearning(request: UnlearnRequest):
@@ -76,7 +75,6 @@ def check_unlearn_status(task_arn: str = Query(..., description="Mã ARN của T
         task = response['tasks'][0]
         last_status = task['lastStatus']
         
-        # Nếu task đã dừng, kiểm tra xem nó thành công (ExitCode 0) hay lỗi
         if last_status == 'STOPPED':
             stop_code = task.get('stopCode', 'UNKNOWN')
             containers = task.get('containers', [])
@@ -96,7 +94,6 @@ def check_unlearn_status(task_arn: str = Query(..., description="Mã ARN của T
                     "exit_code": exit_code
                 }
                 
-        # Các trạng thái đang chạy: PROVISIONING, PENDING, ACTIVATING, RUNNING
         return {
             "status": last_status,
             "message": f"Hệ thống đang xử lý. Trạng thái hiện tại: {last_status}"
