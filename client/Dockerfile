@@ -11,6 +11,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY client/client.py .
 COPY client/data_loader.py .
+COPY client/sisa_exact.py .
 
 RUN mkdir -p /app/data
 

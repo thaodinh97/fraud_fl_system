@@ -15,9 +15,33 @@ ecs_client = boto3.client('ecs', region_name='us-east-1')
 class UnlearnRequest(BaseModel):
     client_id: int
     server_ip: str
-    subnet_id: list[str]
-    sg_id: list[str]
-    forget_ids: list[str]  
+    subnet_id: list[str] = SUBNETS
+    sg_id: list[str] = SECURITY_GROUPS
+    forget_ids: list[str]
+    unlearning_mode: str = "flower_sisa"
+    sisa_registry_uri: str | None = None
+    sisa_output_registry_uri: str | None = None
+
+
+def _build_client_command(request: UnlearnRequest, forget_ids_str: str) -> list[str]:
+    command = [
+        "--cid", str(request.client_id),
+        "--server-address", f"{request.server_ip}:8080",
+        "--data-dir", "s3://dacn-fraud-detection-data/data",
+        "--forget-ids", forget_ids_str,
+        "--unlearning-mode", request.unlearning_mode,
+    ]
+    if request.unlearning_mode == "exact_sisa":
+        if not request.sisa_registry_uri or not request.sisa_output_registry_uri:
+            raise HTTPException(
+                status_code=400,
+                detail="exact_sisa requires sisa_registry_uri and sisa_output_registry_uri",
+            )
+        command.extend([
+            "--sisa-registry-uri", request.sisa_registry_uri,
+            "--sisa-output-registry-uri", request.sisa_output_registry_uri,
+        ])
+    return command
 
 @app.post("/api/v1/unlearn")
 def trigger_client_unlearning(request: UnlearnRequest):
@@ -30,8 +54,8 @@ def trigger_client_unlearning(request: UnlearnRequest):
             launchType='FARGATE',
             networkConfiguration={
                 'awsvpcConfiguration': {
-                    'subnets': [request.subnet_id],
-                    'securityGroups': [request.sg_id],
+                    'subnets': request.subnet_id,
+                    'securityGroups': request.sg_id,
                     'assignPublicIp': 'ENABLED'
                 }
             },
@@ -39,12 +63,7 @@ def trigger_client_unlearning(request: UnlearnRequest):
                 'containerOverrides': [
                     {
                         'name': 'client-container',
-                        'command': [
-                            "--cid", str(request.client_id),
-                            "--server-address", f"{request.server_ip}:8080",
-                            "--data-dir", "s3://dacn-fraud-detection-data/data",
-                            "--forget-ids", forget_ids_str
-                        ]
+                        'command': _build_client_command(request, forget_ids_str)
                     }
                 ]
             }

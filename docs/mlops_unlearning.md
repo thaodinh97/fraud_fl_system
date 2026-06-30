@@ -235,3 +235,55 @@ Mark the AWS unlearning test as passed only if all of these are true:
 5. The next client `fit` log shows the reduced sample count.
 6. `verify_unlearning.py` produces metrics for confidence, retrain-reference distance, and membership inference.
 7. Verification metrics satisfy the agreed data/model/privacy/utility gates.
+
+## SISA exact unlearning mode from the notebook
+
+The Kaggle notebook's new method has been promoted into the MLOps code path as `client/sisa_exact.py` and can be invoked by the ECS client task with `--unlearning-mode exact_sisa`.
+
+### What changes in exact mode
+
+- The production artifact is a **SISA registry**: one serialized XGBoost booster per `(client_id, shard_id)` plus its retained sample IDs and sample count.
+- The global predictor is a weighted ensemble over all non-empty shard boosters instead of a single fine-tuned global booster.
+- An unlearning request maps `forget_ids` to local indices for the target client, retrains only affected shards, replaces those registry entries, and writes a new registry artifact.
+- The old `flower_sisa` mode remains available for the current Flower/FedXgbBagging path.
+
+### Orchestrator request for exact mode
+
+```bash
+curl -sS -X POST "${ORCH_URL}/api/v1/unlearn" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "client_id": 0,
+    "server_ip": "<flower-server-public-ip>",
+    "forget_ids": ["102", "504", "809"],
+    "unlearning_mode": "exact_sisa",
+    "sisa_registry_uri": "s3://dacn-fraud-detection-data/models/sisa/original_registry.pkl",
+    "sisa_output_registry_uri": "s3://dacn-fraud-detection-data/models/sisa/unlearn_requests/<request_id>/registry.pkl"
+  }'
+```
+
+The ECS client will exit after writing `sisa_output_registry_uri`; it does not reconnect to the Flower server in `exact_sisa` mode because the exact method updates the ensemble registry directly.
+
+### Direct local/S3 client command
+
+```bash
+python client/client.py \
+  --cid 0 \
+  --data-dir s3://dacn-fraud-detection-data/data \
+  --forget-ids 102,504,809 \
+  --unlearning-mode exact_sisa \
+  --sisa-registry-uri s3://dacn-fraud-detection-data/models/sisa/original_registry.pkl \
+  --sisa-output-registry-uri s3://dacn-fraud-detection-data/models/sisa/unlearn_requests/<request_id>/registry.pkl
+```
+
+### Artifact gate for production
+
+For every `exact_sisa` request, store these fields in the audit manifest together with the verification metrics:
+
+- `unlearning_mode=exact_sisa`
+- source `sisa_registry_uri`
+- output `sisa_output_registry_uri`
+- target `client_id`
+- requested/found/missing `forget_ids`
+- affected shard IDs
+- total retained samples per affected shard after retraining
