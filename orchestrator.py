@@ -7,14 +7,16 @@ app = FastAPI(title="Fraud Detection MLOps Control Plane")
 # Cấu hình các biến hạ tầng (Lấy từ Terraform)
 CLUSTER_NAME = "fraud-detection-fl-project-cluster"
 TASK_DEFINITION = "fraud-detection-fl-project-client"
-SUBNETS = ["subnet-0265e2d9fb4c9e4e8"] 
-SECURITY_GROUPS = ["sg-0e71868220975418c"] 
+SUBNETS = ["subnet-045784f13bc909178"] 
+SECURITY_GROUPS = ["sg-09b753cd080d68a2a"] 
 
 ecs_client = boto3.client('ecs', region_name='us-east-1')
 
 class UnlearnRequest(BaseModel):
     client_id: int
     server_ip: str
+    subnet_id: list[str]
+    sg_id: list[str]
     forget_ids: list[str]  
 
 @app.post("/api/v1/unlearn")
@@ -28,8 +30,8 @@ def trigger_client_unlearning(request: UnlearnRequest):
             launchType='FARGATE',
             networkConfiguration={
                 'awsvpcConfiguration': {
-                    'subnets': SUBNETS,
-                    'securityGroups': SECURITY_GROUPS,
+                    'subnets': [request.subnet_id],
+                    'securityGroups': [request.sg_id],
                     'assignPublicIp': 'ENABLED'
                 }
             },

@@ -35,7 +35,7 @@ DEFAULT_CONFIG = {
     "patience": 15,
     "monitor_metric": "auc_pr",
     "model_save_dir": "artifacts",
-    "model_filename": "round_005_global_model.json",
+    "model_filename": "global_model.json",
     "num_cpus_per_client": 2,
     "num_gpus_per_client": 0,
 }
@@ -222,7 +222,7 @@ class BenchmarkStrategy(EarlyStoppingFedXgbBagging):
     def __init__(
         self,
         model_save_dir: str = "artifacts",
-        model_filename: str = "round_005_global_model.json",
+        model_filename: str = "global_model.json",
         auto_save: bool = True,
         **kwargs,
     ) -> None:
