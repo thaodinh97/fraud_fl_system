@@ -2,12 +2,24 @@ import argparse
 import logging
 import os
 import pickle
+import sys
+
+sys.path.insert(0, os.path.dirname(__file__))
 from typing import Dict, List, Optional
 import urllib.parse
 import boto3
 import flwr as fl
 import numpy as np
 import xgboost as xgb
+
+from sisa_exact import (
+    DEFAULT_SISA_PARAMS,
+    ExactSISAClient,
+    load_registry,
+    save_registry,
+    update_registry_with_affected_shards,
+)
+
 from sklearn.metrics import (
     accuracy_score,
     average_precision_score,
@@ -319,6 +331,24 @@ def main():
         default="",
         help="Danh sách ID cần xóa, phân tách bởi dấu phẩy",
     )
+    parser.add_argument(
+        "--unlearning-mode",
+        choices=["flower_sisa", "exact_sisa"],
+        default="flower_sisa",
+        help="flower_sisa giữ luồng Flower hiện tại; exact_sisa thay thế only affected shard entries trong SISA registry.",
+    )
+    parser.add_argument(
+        "--sisa-registry-uri",
+        default="",
+        help="Local path hoặc s3:// URI tới registry pickle của SISA global ensemble.",
+    )
+    parser.add_argument(
+        "--sisa-output-registry-uri",
+        default="",
+        help="Local path hoặc s3:// URI để lưu registry sau exact unlearning.",
+    )
+    parser.add_argument("--num-shards", type=int, default=20, help="Số shard cho exact_sisa.")
+    parser.add_argument("--sisa-rounds", type=int, default=150, help="Số boosting rounds mỗi SISA shard.")
     args = parser.parse_args()
 
     # Load dữ liệu Client
@@ -356,10 +386,41 @@ def main():
     client = SISAXGBoostClient(client_data)
 
     if args.forget_ids:
-        forget_ids = [item.strip() for item in args.forget_ids.split(",") if item.strip()]
+        forget_ids = [int(item.strip()) for item in args.forget_ids.split(",") if item.strip()]
+        if forget_ids and args.unlearning_mode == "exact_sisa":
+            if not args.sisa_registry_uri or not args.sisa_output_registry_uri:
+                raise ValueError("exact_sisa requires --sisa-registry-uri and --sisa-output-registry-uri")
+            logger.info("Đang thực hiện SISA exact unlearning cho IDs: %s", forget_ids)
+            registry = load_registry(args.sisa_registry_uri)
+            fixed_shards = [
+                registry[(args.cid, shard_id)]["train_indices"]
+                for shard_id in range(args.num_shards)
+                if (args.cid, shard_id) in registry
+            ] or None
+            exact_client = ExactSISAClient(
+                client_data,
+                cid=args.cid,
+                num_shards=args.num_shards,
+                params=DEFAULT_SISA_PARAMS,
+                num_boost_round=args.sisa_rounds,
+                fixed_shard_indices=fixed_shards,
+            ).train_all_shards()
+            forget_local_indices = exact_client.local_indices_for_sample_ids(forget_ids)
+            unlearned_registry, affected_shards = update_registry_with_affected_shards(
+                registry, exact_client, forget_local_indices
+            )
+            save_registry(unlearned_registry, args.sisa_output_registry_uri)
+            logger.info(
+                "SISA exact unlearning hoàn tất: requested=%s found=%s affected_shards=%s output=%s",
+                len(forget_ids),
+                len(forget_local_indices),
+                affected_shards,
+                args.sisa_output_registry_uri,
+            )
+            return
         if forget_ids:
             logger.info(f"Đang thực hiện unlearning cho IDs: {forget_ids}")
-            client.handle_batch_unlearning([int(item) for item in forget_ids])
+            client.handle_batch_unlearning(forget_ids)
 
     # Bắt đầu kết nối gRPC tới Server
     logger.info(f"Đang kết nối tới server tại {args.server_address}...")
